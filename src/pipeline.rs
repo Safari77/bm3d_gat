@@ -172,6 +172,21 @@ impl<F: Bm3dFloat> Bm3dPlans<F> {
             ifft_1d_plans,
         }
     }
+
+    #[inline]
+    pub(crate) fn patch_size(&self) -> usize {
+        self.fft_2d_row.len()
+    }
+
+    #[inline]
+    pub(crate) fn max_matches(&self) -> usize {
+        self.fft_1d_plans.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(crate) fn fft_2d_row_plan(&self) -> &Arc<dyn Fft<F>> {
+        &self.fft_2d_row
+    }
 }
 
 // =============================================================================
@@ -866,12 +881,12 @@ impl<F: Bm3dFloat> KernelChunkScratch<F> {
     }
 }
 
-struct KernelScratchPool<F: Bm3dFloat> {
+pub(crate) struct KernelScratchPool<F: Bm3dFloat> {
     chunks: Vec<KernelChunkScratch<F>>,
 }
 
 impl<F: Bm3dFloat> KernelScratchPool<F> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { chunks: Vec::new() }
     }
 
@@ -1023,7 +1038,7 @@ fn resolve_use_hadamard_decision(
 ///
 /// Default is quality-first (`false`). Set `BM3D_USE_HADAMARD=1`
 /// to enable speed-first behavior for 8x8 patches.
-fn resolve_use_hadamard(patch_size: usize, per_call_override: Option<bool>) -> bool {
+pub(crate) fn resolve_use_hadamard(patch_size: usize, per_call_override: Option<bool>) -> bool {
     let explicit_override = hadamard_fast_path_override();
     let env_value = std::env::var(USE_HADAMARD_ENV).ok();
     resolve_use_hadamard_decision(
@@ -1436,18 +1451,21 @@ pub fn run_bm3d_kernel<F: Bm3dFloat>(
         mode,
         sigma_psd,
         sigma_map,
+        None,
         config,
         plans,
         &mut scratch_pool,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bm3d_kernel_with_scratch<F: Bm3dFloat>(
     input_noisy: ArrayView2<F>,
     input_pilot: ArrayView2<F>,
     mode: Bm3dMode,
     sigma_psd: ArrayView2<F>,
     sigma_map: ArrayView2<F>,
+    stationary_patch_var: Option<&[F]>,
     config: &Bm3dKernelConfig<F>,
     plans: &Bm3dPlans<F>,
     scratch_pool: &mut KernelScratchPool<F>,
@@ -1682,12 +1700,77 @@ fn run_bm3d_kernel_with_scratch<F: Bm3dFloat>(
                     let spatial_scale = F::usize_as(patch_size);
                     let spatial_scale_sq = spatial_scale * spatial_scale;
                     let threshold_sq = threshold * threshold;
+                    let patch_area_total = patch_size * patch_size;
+                    let stationary_mean_var = stationary_patch_var.map(|vars| {
+                        let sum: F = vars.iter().copied().sum();
+                        if patch_area_total > 0 {
+                            sum / F::usize_as(patch_area_total)
+                        } else {
+                            F::zero()
+                        }
+                    });
                     timed!(profile_timing, stats.filtering_ns, {
                         match mode {
                             Bm3dMode::HardThreshold => {
                                 let mut nz_count = 0usize;
                                 let patch_area = patch_size * patch_size;
-                                if use_colored_noise {
+                                if let Some(patch_sigma_sq) = stationary_patch_var {
+                                    let k_f = F::usize_as(k);
+                                    let scale = threshold_sq * k_f * spatial_scale_sq;
+                                    let hard_thresholds_sq = &mut worker.coeff_buffer;
+                                    for rc in 0..patch_area {
+                                        hard_thresholds_sq[rc] = scale * patch_sigma_sq[rc];
+                                    }
+
+                                    let mut retained_var = F::zero();
+                                    if let Some(noisy) =
+                                        worker.g_noisy_c.as_slice_memory_order_mut()
+                                    {
+                                        for i in 0..k {
+                                            let base = i * patch_area;
+                                            for rc in 0..patch_area {
+                                                let idx = base + rc;
+                                                if idx > 0
+                                                    && noisy[idx].norm_sqr()
+                                                        < hard_thresholds_sq[rc]
+                                                {
+                                                    noisy[idx] = Complex::new(F::zero(), F::zero());
+                                                } else {
+                                                    retained_var += patch_sigma_sq[rc];
+                                                    nz_count += 1;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for i in 0..k {
+                                            for r in 0..patch_size {
+                                                for c in 0..patch_size {
+                                                    let rc = r * patch_size + c;
+                                                    if !(i == 0 && rc == 0)
+                                                        && worker.g_noisy_c[[i, r, c]].norm_sqr()
+                                                            < hard_thresholds_sq[rc]
+                                                    {
+                                                        worker.g_noisy_c[[i, r, c]] =
+                                                            Complex::new(F::zero(), F::zero());
+                                                    } else {
+                                                        retained_var += patch_sigma_sq[rc];
+                                                        nz_count += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mean_var = stationary_mean_var.unwrap_or(F::zero());
+                                    weight_g = if mean_var > wiener_eps {
+                                        let rel_retained = retained_var / mean_var;
+                                        (F::one() / (rel_retained + wiener_eps))
+                                            .min(max_wiener_weight)
+                                    } else if nz_count > 0 {
+                                        F::one() / F::usize_as(nz_count)
+                                    } else {
+                                        F::one()
+                                    };
+                                } else if use_colored_noise {
                                     // Hard threshold map varies per coefficient when colored
                                     // noise PSD is enabled.
                                     let hard_thresholds_sq = &mut worker.coeff_buffer;
@@ -1774,14 +1857,75 @@ fn run_bm3d_kernel_with_scratch<F: Bm3dFloat>(
                                         }
                                     }
                                 }
-                                if nz_count > 0 {
+                                if stationary_patch_var.is_none() && nz_count > 0 {
                                     weight_g = F::one() / (F::usize_as(nz_count) + F::one());
                                 }
                             }
                             Bm3dMode::Wiener => {
                                 let mut wiener_sum = F::zero();
                                 let patch_area = patch_size * patch_size;
-                                if use_colored_noise {
+                                if let Some(patch_sigma_sq) = stationary_patch_var {
+                                    let k_f = F::usize_as(k);
+                                    let scale = k_f * spatial_scale_sq;
+                                    let noise_vars = &mut worker.coeff_buffer;
+                                    for rc in 0..patch_area {
+                                        noise_vars[rc] = scale * patch_sigma_sq[rc];
+                                    }
+
+                                    let mut wiener_var_sum = F::zero();
+                                    if let (Some(noisy), Some(pilot)) = (
+                                        worker.g_noisy_c.as_slice_memory_order_mut(),
+                                        worker.g_pilot_c.as_slice_memory_order(),
+                                    ) {
+                                        for i in 0..k {
+                                            let base = i * patch_area;
+                                            for rc in 0..patch_area {
+                                                let idx = base + rc;
+                                                if idx == 0 {
+                                                    wiener_var_sum += patch_sigma_sq[0];
+                                                    wiener_sum += F::one();
+                                                } else {
+                                                    let p_pow = pilot[idx].norm_sqr();
+                                                    let w = p_pow
+                                                        / (p_pow + noise_vars[rc] + wiener_eps);
+                                                    noisy[idx] *= w;
+                                                    wiener_var_sum += w * w * patch_sigma_sq[rc];
+                                                    wiener_sum += w * w;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for i in 0..k {
+                                            for r in 0..patch_size {
+                                                for c in 0..patch_size {
+                                                    let rc = r * patch_size + c;
+                                                    if i == 0 && rc == 0 {
+                                                        wiener_var_sum += patch_sigma_sq[0];
+                                                        wiener_sum += F::one();
+                                                    } else {
+                                                        let p_pow =
+                                                            worker.g_pilot_c[[i, r, c]].norm_sqr();
+                                                        let w = p_pow
+                                                            / (p_pow + noise_vars[rc] + wiener_eps);
+                                                        worker.g_noisy_c[[i, r, c]] *= w;
+                                                        wiener_var_sum +=
+                                                            w * w * patch_sigma_sq[rc];
+                                                        wiener_sum += w * w;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mean_var = stationary_mean_var.unwrap_or(F::zero());
+                                    weight_g = if mean_var > wiener_eps {
+                                        let rel_var_sum = wiener_var_sum / mean_var;
+                                        (F::one() / (rel_var_sum + wiener_eps))
+                                            .min(max_wiener_weight)
+                                    } else {
+                                        (F::one() / (wiener_sum + wiener_eps))
+                                            .min(max_wiener_weight)
+                                    };
+                                } else if use_colored_noise {
                                     // Wiener noise variance map varies per coefficient when
                                     // colored noise PSD is enabled.
                                     let noise_vars = &mut worker.coeff_buffer;
@@ -1866,9 +2010,12 @@ fn run_bm3d_kernel_with_scratch<F: Bm3dFloat>(
                                         }
                                     }
                                 }
-                                weight_g = F::one() / (wiener_sum * scalar_sigma_sq + wiener_eps);
-                                if weight_g > max_wiener_weight {
-                                    weight_g = max_wiener_weight;
+                                if stationary_patch_var.is_none() {
+                                    weight_g =
+                                        F::one() / (wiener_sum * scalar_sigma_sq + wiener_eps);
+                                    if weight_g > max_wiener_weight {
+                                        weight_g = max_wiener_weight;
+                                    }
                                 }
                             }
                         }
@@ -2076,6 +2223,70 @@ pub fn run_bm3d_step<F: Bm3dFloat>(
     ))
 }
 
+/// Run a BM3D step under stationary 2D colored noise with per-basis-element patch variances.
+///
+/// `patch_sigma_sq` has length `config.patch_size * config.patch_size` (row-major) and holds
+/// the normalized 2D transform variance `Var(T_2D(noise)[r, c]) / patch_size^2` for each
+/// 2D basis element `(r, c)`.
+pub(crate) fn run_bm3d_step_stationary_colored<F: Bm3dFloat>(
+    input_noisy: ArrayView2<F>,
+    input_pilot: ArrayView2<F>,
+    mode: Bm3dMode,
+    patch_sigma_sq: &[F],
+    config: &Bm3dKernelConfig<F>,
+    plans: &Bm3dPlans<F>,
+    scratch_pool: &mut KernelScratchPool<F>,
+) -> Result<Array2<F>, String> {
+    if input_pilot.dim() != input_noisy.dim() {
+        return Err(format!(
+            "Dimension mismatch: input_noisy has shape {:?}, but input_pilot has shape {:?}",
+            input_noisy.dim(),
+            input_pilot.dim()
+        ));
+    }
+    let expected_len = config
+        .patch_size
+        .checked_mul(config.patch_size)
+        .ok_or_else(|| "patch_size overflow".to_string())?;
+    if patch_sigma_sq.len() != expected_len {
+        return Err(format!(
+            "patch_sigma_sq length mismatch: expected {}, got {}",
+            expected_len,
+            patch_sigma_sq.len()
+        ));
+    }
+    if plans.patch_size() != config.patch_size {
+        return Err(format!(
+            "Bm3dPlans patch_size ({}) does not match config.patch_size ({})",
+            plans.patch_size(),
+            config.patch_size
+        ));
+    }
+    if plans.max_matches() < config.max_matches {
+        return Err(format!(
+            "Bm3dPlans max_matches ({}) is smaller than config.max_matches ({})",
+            plans.max_matches(),
+            config.max_matches
+        ));
+    }
+    check_kernel_strides(config)?;
+    let (rows, cols) = input_noisy.dim();
+    check_image_size(rows, cols, config.patch_size)?;
+
+    let dummy = Array2::<F>::zeros((1, 1));
+    Ok(run_bm3d_kernel_with_scratch(
+        input_noisy,
+        input_pilot,
+        mode,
+        dummy.view(),
+        dummy.view(),
+        Some(patch_sigma_sq),
+        config,
+        plans,
+        scratch_pool,
+    ))
+}
+
 /// Run BM3D step on a 3D stack of images.
 ///
 /// An optional `progress_fn` callback is invoked after each slice with
@@ -2132,6 +2343,7 @@ pub fn run_bm3d_step_stack<F: Bm3dFloat>(
             mode,
             sigma_psd,
             map_slice,
+            None,
             config,
             plans,
             &mut scratch_pool,

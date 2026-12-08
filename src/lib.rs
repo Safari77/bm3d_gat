@@ -9,6 +9,7 @@
 //! All public functions are generic over this trait.
 
 pub mod block_matching;
+pub mod deblur;
 pub mod filtering;
 pub mod float_trait;
 pub mod fourier_svd;
@@ -22,6 +23,10 @@ pub mod utils;
 
 // Re-export commonly used types at the crate root
 pub use block_matching::PatchMatch;
+pub use deblur::{
+    Bm3dDeblurConfig, bm3d_deblur, bm3d_deblur_with_plans, boxcar_psf, estimate_white_noise_sigma,
+    gaussian_psf,
+};
 pub use float_trait::Bm3dFloat;
 pub use multiscale::{
     MultiscaleConfig, multiscale_bm3d_streak_removal, multiscale_bm3d_streak_removal_with_plans,

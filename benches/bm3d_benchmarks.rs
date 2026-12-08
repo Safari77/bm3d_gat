@@ -2,14 +2,17 @@
 //!
 //! Run with: cargo bench -p bm3d_core
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use ndarray::Array2;
 use rand::prelude::*;
 use rustfft::FftPlanner;
 
 use bm3d_core::block_matching::{compute_integral_images, find_similar_patches};
 use bm3d_core::{
-    Bm3dKernelConfig, Bm3dMode, Bm3dPlans, estimate_streak_profile_impl, fft2d, ifft2d,
+    Bm3dDeblurConfig, Bm3dKernelConfig, Bm3dMode, Bm3dPlans, bm3d_deblur_with_plans, boxcar_psf,
+    estimate_streak_profile_impl, estimate_white_noise_sigma, fft2d, gaussian_psf, ifft2d,
     run_bm3d_kernel, wht2d_8x8_forward, wht2d_8x8_inverse,
 };
 
@@ -438,6 +441,120 @@ fn bench_precision_comparison(c: &mut Criterion) {
 }
 
 // =============================================================================
+// BM3D-DEB Deblurring Benchmarks
+// =============================================================================
+
+fn bench_bm3d_deblur(c: &mut Criterion) {
+    let mut group = c.benchmark_group("bm3d_deblur");
+    group.sample_size(10);
+
+    let psf_gauss_f32 = gaussian_psf::<f32>(1.2, 1.2);
+    let psf_box_f32 = boxcar_psf::<f32>(3, 3);
+    let psf_gauss_f64 = gaussian_psf::<f64>(1.2, 1.2);
+
+    let config_f32 = Bm3dDeblurConfig::<f32> {
+        sigma: 0.02,
+        reg_ri: 1.0,
+        reg_rwi: 1.0,
+        patch_size: 8,
+        step_size: 3,
+        search_window: 24,
+        max_matches: 16,
+        ..Default::default()
+    };
+    let plans_f32 = Bm3dPlans::<f32>::new(config_f32.patch_size, config_f32.max_matches);
+
+    for size in [64usize, 128, 256] {
+        let image = random_matrix_f32(size, size, 2026);
+        group.throughput(Throughput::Elements((size * size) as u64));
+        group.bench_with_input(BenchmarkId::new("gauss_1.2_f32", size), &image, |b, img| {
+            b.iter(|| {
+                black_box(
+                    bm3d_deblur_with_plans(
+                        black_box(img.view()),
+                        black_box(psf_gauss_f32.view()),
+                        black_box(&config_f32),
+                        &plans_f32,
+                    )
+                    .expect("valid benchmark inputs"),
+                )
+            })
+        });
+    }
+
+    // Compare PSF type, Hadamard fast path, f64 precision, and white-noise sigma estimation at 128x128
+    let size = 128usize;
+    let image_128_f32 = random_matrix_f32(size, size, 128);
+    let image_128_f64 = random_matrix_f64(size, size, 128);
+    group.throughput(Throughput::Elements((size * size) as u64));
+
+    group.bench_function("box_3x3_f32/128", |b| {
+        b.iter(|| {
+            black_box(
+                bm3d_deblur_with_plans(
+                    black_box(image_128_f32.view()),
+                    black_box(psf_box_f32.view()),
+                    black_box(&config_f32),
+                    &plans_f32,
+                )
+                .expect("valid benchmark inputs"),
+            )
+        })
+    });
+
+    let config_hadamard = Bm3dDeblurConfig::<f32> {
+        use_hadamard_fast_path: Some(true),
+        ..config_f32.clone()
+    };
+    group.bench_function("gauss_1.2_hadamard_f32/128", |b| {
+        b.iter(|| {
+            black_box(
+                bm3d_deblur_with_plans(
+                    black_box(image_128_f32.view()),
+                    black_box(psf_gauss_f32.view()),
+                    black_box(&config_hadamard),
+                    &plans_f32,
+                )
+                .expect("valid benchmark inputs"),
+            )
+        })
+    });
+
+    let config_f64 = Bm3dDeblurConfig::<f64> {
+        sigma: 0.02,
+        reg_ri: 1.0,
+        reg_rwi: 1.0,
+        patch_size: 8,
+        step_size: 3,
+        search_window: 24,
+        max_matches: 16,
+        ..Default::default()
+    };
+    let plans_f64 = Bm3dPlans::<f64>::new(config_f64.patch_size, config_f64.max_matches);
+    group.bench_function("gauss_1.2_f64/128", |b| {
+        b.iter(|| {
+            black_box(
+                bm3d_deblur_with_plans(
+                    black_box(image_128_f64.view()),
+                    black_box(psf_gauss_f64.view()),
+                    black_box(&config_f64),
+                    &plans_f64,
+                )
+                .expect("valid benchmark inputs"),
+            )
+        })
+    });
+
+    let image_512_f32 = random_matrix_f32(512, 512, 512);
+    group.throughput(Throughput::Elements(512 * 512));
+    group.bench_function("estimate_white_noise_sigma_f32/512", |b| {
+        b.iter(|| black_box(estimate_white_noise_sigma(black_box(image_512_f32.view()))))
+    });
+
+    group.finish();
+}
+
+// =============================================================================
 // Criterion Configuration
 // =============================================================================
 
@@ -449,6 +566,7 @@ criterion_group!(
     bench_streak_profile,
     bench_bm3d_full,
     bench_precision_comparison,
+    bench_bm3d_deblur,
 );
 
 criterion_main!(benches);
