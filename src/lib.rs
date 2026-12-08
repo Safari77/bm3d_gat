@@ -13,6 +13,7 @@ pub mod deblur;
 pub mod filtering;
 pub mod float_trait;
 pub mod fourier_svd;
+pub mod gat;
 pub mod multiscale;
 pub mod noise_estimation;
 pub mod orchestration;
@@ -28,6 +29,11 @@ pub use deblur::{
     gaussian_psf,
 };
 pub use float_trait::Bm3dFloat;
+pub use gat::{
+    Bm3dGatConfig, GatInverseMode, PoissonGaussianParams, bm3d_gat_denoise,
+    bm3d_gat_denoise_with_plans, estimate_poisson_gaussian_params, gat_forward, gat_forward_sample,
+    gat_inverse, gat_inverse_sample,
+};
 pub use multiscale::{
     MultiscaleConfig, multiscale_bm3d_streak_removal, multiscale_bm3d_streak_removal_with_plans,
 };

@@ -11,9 +11,11 @@ use rustfft::FftPlanner;
 
 use bm3d_core::block_matching::{compute_integral_images, find_similar_patches};
 use bm3d_core::{
-    Bm3dDeblurConfig, Bm3dKernelConfig, Bm3dMode, Bm3dPlans, bm3d_deblur_with_plans, boxcar_psf,
-    estimate_streak_profile_impl, estimate_white_noise_sigma, fft2d, gaussian_psf, ifft2d,
-    run_bm3d_kernel, wht2d_8x8_forward, wht2d_8x8_inverse,
+    Bm3dDeblurConfig, Bm3dGatConfig, Bm3dKernelConfig, Bm3dMode, Bm3dPlans, GatInverseMode,
+    PoissonGaussianParams, bm3d_deblur_with_plans, bm3d_gat_denoise_with_plans, boxcar_psf,
+    estimate_poisson_gaussian_params, estimate_streak_profile_impl, estimate_white_noise_sigma,
+    fft2d, gat_forward, gat_inverse, gaussian_psf, ifft2d, run_bm3d_kernel, wht2d_8x8_forward,
+    wht2d_8x8_inverse,
 };
 
 // =============================================================================
@@ -555,6 +557,96 @@ fn bench_bm3d_deblur(c: &mut Criterion) {
 }
 
 // =============================================================================
+// Generalized Anscombe Transform (GAT) & Poisson-Gaussian BM3D Benchmarks
+// =============================================================================
+
+fn bench_bm3d_gat(c: &mut Criterion) {
+    let mut group = c.benchmark_group("bm3d_gat");
+    group.sample_size(10);
+
+    let params_16bit = PoissonGaussianParams::<f32>::with_black_level(1.5, 4.0, 256.0);
+    let raw_512 = random_matrix_f32(512, 512, 16384).mapv(|v| 256.0 + v * 16_000.0);
+
+    group.throughput(Throughput::Elements(512 * 512));
+    group.bench_function("gat_forward_inverse_unbiased_f32/512", |b| {
+        b.iter(|| {
+            let fwd = gat_forward(black_box(raw_512.view()), black_box(&params_16bit))
+                .expect("valid GAT input");
+            black_box(
+                gat_inverse(
+                    black_box(fwd.view()),
+                    black_box(&params_16bit),
+                    GatInverseMode::ClosedFormUnbiased,
+                )
+                .expect("valid GAT inverse"),
+            )
+        })
+    });
+
+    group.bench_function("estimate_poisson_gaussian_params_f32/512", |b| {
+        b.iter(|| {
+            black_box(estimate_poisson_gaussian_params(
+                black_box(raw_512.view()),
+                black_box(256.0_f32),
+            ))
+        })
+    });
+
+    let gat_cfg = Bm3dGatConfig::<f32> {
+        noise: Some(params_16bit),
+        patch_size: 8,
+        step_size: 3,
+        search_window: 24,
+        max_matches: 16,
+        ..Default::default()
+    };
+    let plans = Bm3dPlans::<f32>::new(gat_cfg.patch_size, gat_cfg.max_matches);
+
+    for size in [64usize, 128, 256] {
+        let raw_img = random_matrix_f32(size, size, 4096).mapv(|v| 256.0 + v * 16_000.0);
+        group.throughput(Throughput::Elements((size * size) as u64));
+        group.bench_with_input(
+            BenchmarkId::new("known_params_f32", size),
+            &raw_img,
+            |b, img| {
+                b.iter(|| {
+                    black_box(
+                        bm3d_gat_denoise_with_plans(
+                            black_box(img.view()),
+                            black_box(&gat_cfg),
+                            &plans,
+                        )
+                        .expect("valid GAT denoise"),
+                    )
+                })
+            },
+        );
+    }
+
+    let raw_128 = random_matrix_f32(128, 128, 999).mapv(|v| 256.0 + v * 16_000.0);
+    let blind_cfg = Bm3dGatConfig::<f32> {
+        noise: None,
+        black_level: 256.0,
+        ..gat_cfg
+    };
+    group.throughput(Throughput::Elements(128 * 128));
+    group.bench_function("blind_auto_params_f32/128", |b| {
+        b.iter(|| {
+            black_box(
+                bm3d_gat_denoise_with_plans(
+                    black_box(raw_128.view()),
+                    black_box(&blind_cfg),
+                    &plans,
+                )
+                .expect("valid blind GAT denoise"),
+            )
+        })
+    });
+
+    group.finish();
+}
+
+// =============================================================================
 // Criterion Configuration
 // =============================================================================
 
@@ -567,6 +659,7 @@ criterion_group!(
     bench_bm3d_full,
     bench_precision_comparison,
     bench_bm3d_deblur,
+    bench_bm3d_gat,
 );
 
 criterion_main!(benches);
