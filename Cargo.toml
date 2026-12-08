@@ -1,0 +1,36 @@
+[package]
+name = "bm3d_core"
+version = "0.13.0"
+edition = "2024"
+description = "Pure Rust BM3D denoising algorithm core"
+license = "MIT"
+repository = "https://github.com/ornlneutronimaging/bm3dornl"
+readme = "README.md"
+keywords = ["image-processing", "denoising", "bm3d", "noise-reduction", "scientific-computing"]
+categories = ["multimedia::images", "science"]
+authors = ["Oak Ridge National Laboratory Neutron Imaging Team"]
+
+[lib]
+name = "bm3d_core"
+crate-type = ["rlib"]
+
+[dependencies]
+ndarray = "0.17"
+num-traits = "0.2"
+rayon = "1"
+rustfft = "6"
+
+[dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
+libc = "0.2"
+rand = "0.8"
+rand_distr = "0.4"
+
+[[bench]]
+name = "bm3d_benchmarks"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
