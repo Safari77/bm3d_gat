@@ -1,17 +1,18 @@
 [package]
-name = "bm3d_core"
+name = "bm3d_gat"
 version = "0.13.0"
 edition = "2024"
-description = "Pure Rust BM3D denoising algorithm core"
+description = "Pure Rust BM3D denoising algorithm core with Generalized Anscombe Transform"
 license = "MIT"
-repository = "https://github.com/ornlneutronimaging/bm3dornl"
+repository = "https://github.com/Safari77/bm3d_gat"
+#repository = "https://github.com/ornlneutronimaging/bm3dornl"
 readme = "README.md"
 keywords = ["image-processing", "denoising", "bm3d", "noise-reduction", "scientific-computing"]
 categories = ["multimedia::images", "science"]
-authors = ["Oak Ridge National Laboratory Neutron Imaging Team"]
+#authors = ["Oak Ridge National Laboratory Neutron Imaging Team"]
 
 [lib]
-name = "bm3d_core"
+name = "bm3d_gat"
 crate-type = ["rlib"]
 
 [dependencies]
